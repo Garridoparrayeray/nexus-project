@@ -1,0 +1,147 @@
+version: '3.8'
+
+services:
+
+  # BASE DE DATOS 
+  mysql:
+    image: mysql:8.0
+    container_name: nexus-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: nexus_db
+      MYSQL_USER: ${MYSQL_USER:-nexus}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexus123}
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./nexus-db/migrations:/docker-entrypoint-initdb.d  # ejecuta las migraciones al arrancar
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  #  BBDD VISUAL 
+  phpmyadmin:
+    image: phpmyadmin/phpmyadmin
+    container_name: nexus-phpmyadmin
+    environment:
+      PMA_HOST: mysql
+      PMA_PORT: 3306
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+    ports:
+      - "8080:80"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # OBJECTDB (log de auditoría sobre el programa y el almacen de sus logs) 
+  objectdb:
+    image: eclipse-temurin:21-jdk
+    container_name: nexus-objectdb
+    working_dir: /objectdb
+    volumes:
+      - objectdb_data:/objectdb/db
+      - ./nexus-db/objectdb:/objectdb
+    command: tail -f /dev/null  # vacío hasta que configures ObjectDB
+    restart: unless-stopped
+
+  # JAVA CORE (motor ingesta + reglas) 
+  java-core:
+    image: eclipse-temurin:21-jdk
+    container_name: nexus-java-core
+    working_dir: /app
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: nexus_db
+      MYSQL_USER: ${MYSQL_USER:-nexus}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexus123}
+      OBJECTDB_HOST: objectdb
+      N8N_WEBHOOK_URL: http://n8n:5678/webhook
+      WEBSOCKET_PORT: 8765
+    ports:
+      - "8765:8765"  # WebSocket para el dashboard en tiempo real
+    volumes:
+      - ./nexus-core:/app
+      - ./nexus-ghg:/ghg  # librería C compilada accesible desde Java
+    command: tail -f /dev/null  # vacío hasta la Semana 3
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # PHP API REST 
+  php-api:
+    image: php:8.3-fpm
+    container_name: nexus-php-api
+    working_dir: /var/www/api
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: nexus_db
+      MYSQL_USER: ${MYSQL_USER:-nexus}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexus123}
+      JWT_SECRET: ${JWT_SECRET:-cambiar_esto_en_produccion}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      JAVA_CORE_WS: ws://java-core:8765
+    volumes:
+      - ./nexus-api:/var/www/api
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # NGINX (reverse proxy para PHP + frontend) 
+  nginx:
+    image: nginx:alpine
+    container_name: nexus-nginx
+    ports:
+      - "80:80"      # frontend + API
+      - "443:443"    # HTTPS (cuando añadas SSL)
+    volumes:
+      - ./nexus-api/public:/var/www/api/public
+      - ./nexus-web:/var/www/web
+      - ./nexus-landing:/var/www/landing
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf
+    depends_on:
+      - php-api
+    restart: unless-stopped
+
+  # n8n (automatización y workflows) (ultimas semanas para implementacion) 
+  n8n:
+    image: n8nio/n8n
+    container_name: nexus-n8n
+    environment:
+      N8N_BASIC_AUTH_ACTIVE: "true"
+      N8N_BASIC_AUTH_USER: ${N8N_USER:-admin}
+      N8N_BASIC_AUTH_PASSWORD: ${N8N_PASSWORD:-admin123}
+      DB_TYPE: mysqldb
+      DB_MYSQLDB_HOST: mysql
+      DB_MYSQLDB_PORT: 3306
+      DB_MYSQLDB_DATABASE: nexus_n8n
+      DB_MYSQLDB_USER: ${MYSQL_USER:-nexus}
+      DB_MYSQLDB_PASSWORD: ${MYSQL_PASSWORD:-nexus123}
+      WEBHOOK_URL: http://localhost:5678
+    ports:
+      - "5678:5678"  # interfaz visual de n8n
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./nexus-workers:/home/node/.n8n/workflows  # export de workflows
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  mysql_data:      # datos de MySQL 
+  objectdb_data:   # log de auditoría 
+  n8n_data:        # configuración y workflows de n8n
+
+networks:
+  default:
+    name: nexus-network  # todos los contenedores se ven entre sí por nombre
